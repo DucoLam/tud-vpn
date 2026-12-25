@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-# install.sh pins the line above to a Python with TLS 1.3, which tudelft.eduvpn.nl requires
+# install.sh pins the line above to a Python with TLS 1.3, which eduVPN portals can require
 # (macOS's own /usr/bin/python3 lacks it).
-"""Fetch a fresh TU Delft eduVPN OpenVPN profile via SSO and swap it into OpenVPN Connect.
+"""Fetch a fresh eduVPN OpenVPN profile via your university login and swap it into OpenVPN Connect.
 
-Every run removes all existing *.tudelft.eduvpn.nl profiles from OpenVPN Connect,
-logs in through the browser (TU Delft SSO), fetches a new config from the eduVPN
-API v3 and imports it under one fixed name. The .ovpn never stays on disk.
+Uses TU Delft unless you pick another university with --setup. Every run logs in through
+the browser, fetches a new config from the eduVPN API v3, removes that university's old
+profiles from OpenVPN Connect and imports the new one. The .ovpn never stays on disk.
 
 Usage:
-  tud-vpn                    # refresh medewerker-defaultgw, or your only profile
+  tud-vpn                    # refresh your default profile
   tud-vpn --profile student  # pick another eduVPN profile
   tud-vpn --list             # show the profiles you can use
-  tud-vpn --clean            # only remove old TU Delft profiles
+  tud-vpn --clean            # only remove your university's old profiles
+  tud-vpn --setup            # choose your university
+  tud-vpn --setup utrecht    # same, searching right away (or give its https:// portal URL)
 """
 
 import argparse
@@ -32,11 +34,10 @@ import urllib.parse
 import urllib.request
 import webbrowser
 
-PORTAL = "https://tudelft.eduvpn.nl"
+SERVER_LIST = "https://disco.eduvpn.org/v2/server_list.json"
+CONFIG = os.path.expanduser("~/.config/tud-vpn/config.json")
+TU_DELFT = {"portal": "https://tudelft.eduvpn.nl", "name": "TU Delft", "profile": "medewerker-defaultgw"}
 CLIENT_ID = "org.eduvpn.app.linux"  # registered public client; allows loopback redirects
-DEFAULT_PROFILE = "medewerker-defaultgw"
-PROFILE_NAME = "TU Delft eduVPN"
-HOST_SUFFIX = ".tudelft.eduvpn.nl"
 CONNECT = "/Applications/OpenVPN Connect/OpenVPN Connect.app/Contents/MacOS/OpenVPN Connect"
 
 
@@ -56,11 +57,100 @@ def fetch(url, data=None, headers=None):
         die(f"{url} -> {e.reason}")
 
 
-def check_reachable():
-    host = urllib.parse.urlparse(PORTAL).hostname
-    ip = socket.gethostbyname(host)
+def load_config():
     try:
-        socket.create_connection((ip, 443), timeout=5).close()
+        with open(CONFIG) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return dict(TU_DELFT)
+    except ValueError:
+        die(f"{CONFIG} is not valid JSON; run: tud-vpn --setup")
+
+
+def save_config(cfg):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG, "w") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+
+
+def ask(prompt):
+    if not sys.stdin.isatty():
+        die("this needs a terminal to ask you a question")
+    try:
+        return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        die("cancelled")
+
+
+def choose(labels, question):
+    for i, label in enumerate(labels, 1):
+        print(f"  {i:2}  {label}")
+    while True:
+        answer = ask(question)
+        if answer.isdigit() and 1 <= int(answer) <= len(labels):
+            return int(answer) - 1
+        print(f"Type a number from 1 to {len(labels)}.")
+
+
+def local_name(name):
+    if not isinstance(name, dict):
+        return name
+    return name.get("en") or name.get("en-US") or next(iter(name.values()))
+
+
+def find_universities(servers, query):
+    words = query.lower().split()
+    found = []
+    for s in servers:
+        if s["server_type"] != "institute_access":
+            continue
+        text = json.dumps([s["display_name"], s.get("keyword_list"), s["base_url"]], ensure_ascii=False).lower()
+        if all(w in text for w in words):
+            found.append(s)
+    return sorted(found, key=lambda s: local_name(s["display_name"]))
+
+
+def setup(query):
+    servers = None
+    while True:
+        query = query or ask("University name or eduVPN portal URL [TU Delft]: ")
+        if not query:
+            cfg = dict(TU_DELFT)
+            break
+        if "://" in query:
+            url = urllib.parse.urlparse(query)
+            if url.scheme != "https" or not url.hostname:
+                die("the portal URL must start with https://")
+            cfg = {"portal": f"https://{url.netloc}", "name": url.hostname}
+            break
+        servers = servers or json.loads(fetch(SERVER_LIST)[0])["server_list"]
+        found = find_universities(servers, query)
+        if found and len(found) <= 20:
+            labels = [f"{local_name(s['display_name'])}  ({s['base_url']})" for s in found]
+            s = found[choose(labels, "Which one? ")]
+            cfg = {"portal": s["base_url"].rstrip("/"), "name": local_name(s["display_name"])}
+            break
+        print(f"{len(found)} matches for '{query}', try a more specific name." if found
+              else f"No university found for '{query}'. Try another name, or paste its portal URL.")
+        query = None
+    if cfg["portal"] == TU_DELFT["portal"]:
+        cfg = dict(TU_DELFT)
+    check_reachable(cfg["portal"])
+    discover(cfg["portal"])
+    save_config(cfg)
+    print(f"Using {cfg['name']} ({cfg['portal']}). Now run: tud-vpn")
+
+
+def check_reachable(portal):
+    url = urllib.parse.urlparse(portal)
+    host, port = url.hostname, url.port or 443
+    try:
+        ip = socket.gethostbyname(host)
+    except OSError as e:
+        die(f"cannot find {host}: {e}")
+    try:
+        socket.create_connection((ip, port), timeout=5).close()
         return
     except OSError as e:
         err = e
@@ -74,9 +164,12 @@ def check_reachable():
     die(f"{host} ({ip}) unreachable: {err}")
 
 
-def discover():
-    text, _ = fetch(f"{PORTAL}/.well-known/vpn-user-portal")
-    return json.loads(text)["api"]["http://eduvpn.org/api#3"]
+def discover(portal):
+    text, _ = fetch(f"{portal}/.well-known/vpn-user-portal")
+    try:
+        return json.loads(text)["api"]["http://eduvpn.org/api#3"]
+    except (ValueError, KeyError, TypeError):
+        die(f"{portal} is not an eduVPN portal with API v3")
 
 
 def login(api):
@@ -97,7 +190,7 @@ def login(api):
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
-            self.wfile.write(b"<h3>TU Delft VPN: logged in, you can close this tab.</h3>")
+            self.wfile.write(b"<h3>eduVPN: logged in, you can close this tab.</h3>")
             done.set()
 
         def log_message(self, *a):
@@ -112,7 +205,7 @@ def login(api):
         "code_challenge": challenge, "code_challenge_method": "S256",
     })
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print("Opening browser for TU Delft SSO...")
+    print("Opening browser for your university login...")
     webbrowser.open(url)
     done.wait(timeout=300)
     server.shutdown()
@@ -136,16 +229,27 @@ def profiles(api, token):
 
 
 def display(p):
-    name = p.get("display_name", p["profile_id"])
-    return name.get("en-US") or next(iter(name.values())) if isinstance(name, dict) else name
+    return local_name(p.get("display_name", p["profile_id"]))
 
 
-def pick_profile(wanted, ids):
-    if wanted is None and len(ids) == 1:
+def pick_profile(wanted, available, cfg):
+    usable = [p for p in available if "openvpn" in p.get("vpn_proto_list", ["openvpn"])]
+    ids = [p["profile_id"] for p in usable]
+    if not ids:
+        die("your account has no OpenVPN profiles here (WireGuard-only ones need the eduVPN app)")
+    if wanted:
+        if wanted not in ids:
+            die(f"profile '{wanted}' not available; pick one of: {', '.join(ids)}")
+        return wanted
+    if cfg.get("profile") in ids:
+        return cfg["profile"]
+    if len(ids) == 1:
         return ids[0]
-    profile = wanted or DEFAULT_PROFILE
-    if profile not in ids:
-        die(f"profile '{profile}' not available; pick one with --profile: {', '.join(ids) or '(none)'}")
+    if not sys.stdin.isatty():
+        die(f"pick a profile with --profile: {', '.join(ids)}")
+    print("Your VPN profiles:")
+    profile = ids[choose([f"{p['profile_id']}  {display(p)}" for p in usable], "Which one should be your default? ")]
+    save_config({**cfg, "profile": profile})
     return profile
 
 
@@ -155,17 +259,22 @@ def fetch_config(api, token, profile_id):
                 {"Authorization": f"Bearer {token}", "Accept": "application/x-openvpn-profile"})
 
 
+def vpn_name(cfg):
+    return f"{cfg['name']} eduVPN"
+
+
 def connect_cli(*args):
     if not os.path.exists(CONNECT):
         die("OpenVPN Connect not found in /Applications")
     return subprocess.run([CONNECT, *args], capture_output=True, text=True).stdout
 
 
-def clean():
+def clean(cfg):
     out = connect_cli("--list-profiles")
     start = out.find("[")
     listed = json.loads(out[start:]) if start >= 0 else []
-    old = [p for p in listed if p.get("host", "").endswith(HOST_SUFFIX) or p.get("name") == PROFILE_NAME]
+    suffix = "." + urllib.parse.urlparse(cfg["portal"]).hostname
+    old = [p for p in listed if p.get("host", "").endswith(suffix) or p.get("name") == vpn_name(cfg)]
     for p in old:
         connect_cli(f"--remove-profile={p['id']}")
         print(f"Removed old profile: {p['name']}")
@@ -174,17 +283,23 @@ def clean():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--profile", help=f"eduVPN profile id (default: {DEFAULT_PROFILE}, or your only profile)")
+    ap.add_argument("--profile", help="eduVPN profile id to use this time")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--clean", action="store_true")
+    ap.add_argument("--setup", nargs="*", metavar="NAME_OR_URL", help="choose your university")
     args = ap.parse_args()
 
-    if args.clean:
-        clean() or print("No old TU Delft profiles found.")
+    if args.setup is not None:
+        setup(" ".join(args.setup))
         return
 
-    check_reachable()
-    api = discover()
+    cfg = load_config()
+    if args.clean:
+        clean(cfg) or print(f"No old {cfg['name']} profiles found.")
+        return
+
+    check_reachable(cfg["portal"])
+    api = discover(cfg["portal"])
     token = login(api)
     available = profiles(api, token)
 
@@ -193,18 +308,18 @@ def main():
             print(f"{p['profile_id']:28} {display(p)}  {p.get('vpn_proto_list', '')}")
         return
 
-    profile = pick_profile(args.profile, [p["profile_id"] for p in available])
+    profile = pick_profile(args.profile, available, cfg)
     config, headers = fetch_config(api, token, profile)
-    clean()
+    clean(cfg)
     with tempfile.NamedTemporaryFile("w", suffix=".ovpn", delete=False) as f:
         f.write(config)
         path = f.name
     try:
         os.chmod(path, 0o600)
-        connect_cli(f"--import-profile={path}", f"--name={PROFILE_NAME}")
+        connect_cli(f"--import-profile={path}", f"--name={vpn_name(cfg)}")
     finally:
         os.unlink(path)
-    print(f"Imported '{PROFILE_NAME}' ({profile}), valid until {headers.get('Expires', 'unknown')}.")
+    print(f"Imported '{vpn_name(cfg)}' ({profile}), valid until {headers.get('Expires', 'unknown')}.")
     print("Connect it from the OpenVPN Connect window.")
 
 
