@@ -34,3 +34,7 @@ case ":$PATH:" in
     *":$bin_dir:"*) ;;
     *) echo "Still needed: add $bin_dir to your PATH, e.g. in ~/.zshrc:  export PATH=\"$bin_dir:\$PATH\"" ;;
 esac
+
+if [ -t 0 ] && [ ! -e "$HOME/.config/tud-vpn/config.json" ]; then
+    "$bin_dir/tud-vpn" --setup
+fi
