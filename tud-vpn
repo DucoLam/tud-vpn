@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+# install.sh pins the line above to a Python with TLS 1.3, which tudelft.eduvpn.nl requires
+# (macOS's own /usr/bin/python3 lacks it).
+"""Fetch a fresh TU Delft eduVPN OpenVPN profile via SSO and swap it into OpenVPN Connect.
+
+Every run removes all existing *.tudelft.eduvpn.nl profiles from OpenVPN Connect,
+logs in through the browser (TU Delft SSO), fetches a new config from the eduVPN
+API v3 and imports it under one fixed name. The .ovpn never stays on disk.
+
+Usage:
+  tud-vpn                    # refresh medewerker-defaultgw, or your only profile
+  tud-vpn --profile student  # pick another eduVPN profile
+  tud-vpn --list             # show the profiles you can use
+  tud-vpn --clean            # only remove old TU Delft profiles
+"""
+
+import argparse
+import base64
+import hashlib
+import http.server
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+
+PORTAL = "https://tudelft.eduvpn.nl"
+CLIENT_ID = "org.eduvpn.app.linux"  # registered public client; allows loopback redirects
+DEFAULT_PROFILE = "medewerker-defaultgw"
+PROFILE_NAME = "TU Delft eduVPN"
+HOST_SUFFIX = ".tudelft.eduvpn.nl"
+CONNECT = "/Applications/OpenVPN Connect/OpenVPN Connect.app/Contents/MacOS/OpenVPN Connect"
+
+
+def die(msg):
+    sys.exit(f"tud-vpn: {msg}")
+
+
+def fetch(url, data=None, headers=None):
+    body = urllib.parse.urlencode(data).encode() if data is not None else None
+    req = urllib.request.Request(url, data=body, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read().decode(), dict(r.headers)
+    except urllib.error.HTTPError as e:
+        die(f"{url} -> HTTP {e.code}: {e.read().decode()[:300]}")
+    except urllib.error.URLError as e:
+        die(f"{url} -> {e.reason}")
+
+
+def check_reachable():
+    host = urllib.parse.urlparse(PORTAL).hostname
+    ip = socket.gethostbyname(host)
+    try:
+        socket.create_connection((ip, 443), timeout=5).close()
+        return
+    except OSError as e:
+        err = e
+    # A host route left behind by an old VPN session on another network blackholes the portal.
+    gw = subprocess.run(["route", "-n", "get", ip], capture_output=True, text=True).stdout
+    default = subprocess.run(["route", "-n", "get", "default"], capture_output=True, text=True).stdout
+    find = lambda s: (re.search(r"gateway: (\S+)", s) or [None, None])[1]
+    if find(gw) and find(gw) != find(default):
+        die(f"{host} ({ip}) unreachable: stale route via {find(gw)}.\n"
+            f"  Fix with: sudo route delete {ip}")
+    die(f"{host} ({ip}) unreachable: {err}")
+
+
+def discover():
+    text, _ = fetch(f"{PORTAL}/.well-known/vpn-user-portal")
+    return json.loads(text)["api"]["http://eduvpn.org/api#3"]
+
+
+def login(api):
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    state = secrets.token_urlsafe(16)
+    result = {}
+    done = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if "code" not in q and "error" not in q:
+                self.send_response(404)
+                self.end_headers()
+                return
+            result.update({k: v[0] for k, v in q.items()})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<h3>TU Delft VPN: logged in, you can close this tab.</h3>")
+            done.set()
+
+        def log_message(self, *a):
+            pass
+
+    # Threaded: Chrome opens idle preconnect sockets that would block a single-threaded server.
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    redirect = f"http://127.0.0.1:{server.server_port}/callback"
+    url = api["authorization_endpoint"] + "?" + urllib.parse.urlencode({
+        "client_id": CLIENT_ID, "redirect_uri": redirect, "response_type": "code",
+        "scope": "config", "state": state,
+        "code_challenge": challenge, "code_challenge_method": "S256",
+    })
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print("Opening browser for TU Delft SSO...")
+    webbrowser.open(url)
+    done.wait(timeout=300)
+    server.shutdown()
+    server.server_close()
+    if "error" in result:
+        die(f"login failed: {result.get('error')} {result.get('error_description', '')}")
+    if "code" not in result:
+        die("login timed out after 5 minutes")
+    if result.get("state") != state:
+        die("login state mismatch, aborting")
+    text, _ = fetch(api["token_endpoint"], {
+        "grant_type": "authorization_code", "code": result["code"],
+        "redirect_uri": redirect, "client_id": CLIENT_ID, "code_verifier": verifier,
+    })
+    return json.loads(text)["access_token"]
+
+
+def profiles(api, token):
+    text, _ = fetch(api["api_endpoint"] + "/info", headers={"Authorization": f"Bearer {token}"})
+    return json.loads(text)["info"]["profile_list"]
+
+
+def display(p):
+    name = p.get("display_name", p["profile_id"])
+    return name.get("en-US") or next(iter(name.values())) if isinstance(name, dict) else name
+
+
+def pick_profile(wanted, ids):
+    if wanted is None and len(ids) == 1:
+        return ids[0]
+    profile = wanted or DEFAULT_PROFILE
+    if profile not in ids:
+        die(f"profile '{profile}' not available; pick one with --profile: {', '.join(ids) or '(none)'}")
+    return profile
+
+
+def fetch_config(api, token, profile_id):
+    return fetch(api["api_endpoint"] + "/connect",
+                {"profile_id": profile_id, "prefer_tcp": "no"},
+                {"Authorization": f"Bearer {token}", "Accept": "application/x-openvpn-profile"})
+
+
+def connect_cli(*args):
+    if not os.path.exists(CONNECT):
+        die("OpenVPN Connect not found in /Applications")
+    return subprocess.run([CONNECT, *args], capture_output=True, text=True).stdout
+
+
+def clean():
+    out = connect_cli("--list-profiles")
+    start = out.find("[")
+    listed = json.loads(out[start:]) if start >= 0 else []
+    old = [p for p in listed if p.get("host", "").endswith(HOST_SUFFIX) or p.get("name") == PROFILE_NAME]
+    for p in old:
+        connect_cli(f"--remove-profile={p['id']}")
+        print(f"Removed old profile: {p['name']}")
+    return len(old)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--profile", help=f"eduVPN profile id (default: {DEFAULT_PROFILE}, or your only profile)")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--clean", action="store_true")
+    args = ap.parse_args()
+
+    if args.clean:
+        clean() or print("No old TU Delft profiles found.")
+        return
+
+    check_reachable()
+    api = discover()
+    token = login(api)
+    available = profiles(api, token)
+
+    if args.list:
+        for p in available:
+            print(f"{p['profile_id']:28} {display(p)}  {p.get('vpn_proto_list', '')}")
+        return
+
+    profile = pick_profile(args.profile, [p["profile_id"] for p in available])
+    config, headers = fetch_config(api, token, profile)
+    clean()
+    with tempfile.NamedTemporaryFile("w", suffix=".ovpn", delete=False) as f:
+        f.write(config)
+        path = f.name
+    try:
+        os.chmod(path, 0o600)
+        connect_cli(f"--import-profile={path}", f"--name={PROFILE_NAME}")
+    finally:
+        os.unlink(path)
+    print(f"Imported '{PROFILE_NAME}' ({profile}), valid until {headers.get('Expires', 'unknown')}.")
+    print("Connect it from the OpenVPN Connect window.")
+
+
+if __name__ == "__main__":
+    main()
