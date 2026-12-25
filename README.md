@@ -59,3 +59,7 @@ connect from the OpenVPN Connect window.
 - Only profiles that support OpenVPN work. For WireGuard-only profiles, use the
   [eduVPN app](https://www.eduvpn.org/client-apps/).
 - Universities that only offer eduVPN's "Secure Internet" (no portal of their own) are not supported.
+
+## License
+
+[MIT](LICENSE)
